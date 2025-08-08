@@ -1,12 +1,33 @@
-FROM ubuntu:20.04
+FROM ubuntu:latest AS snmalloc
+RUN set -eux; \
+        apt-get update; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -qqy --no-install-recommends \
+                ca-certificates dirmngr gnupg wget \
+                dpkg-dev \
+                pkg-config \
+                ca-certificates \
+                libcurl4-openssl-dev \
+                build-essential \
+                libssl-dev \
+                build-essential nasm autotools-dev autoconf tcl tcl-dev uuid-dev \
+                cmake ninja-build clang libatomic1 \
+                git ; \
+        cd /tmp && git clone --branch feature/zero-on-free https://github.com/LaVoultMVP2025/snmalloc.git; \
+        mkdir /tmp/snmalloc/build && cd /tmp/snmalloc/build && \
+        cmake -G Ninja -DCMAKE_BUILD_TYPE=Release DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ .. && ninja; \
+        mkdir -p /usr/local/lib && cp libsnmallocshim.so /usr/local/lib/; 
+
+
+FROM ubuntu:latest AS keydb
+
 SHELL ["/bin/bash","-c"]
 RUN groupadd -r keydb && useradd -r -g keydb keydb
 # use gosu for easy step-down from root: https://github.com/tianon/gosu/releases
-ENV GOSU_VERSION 1.14
+ENV GOSU_VERSION 1.17
 RUN set -eux; \
         savedAptMark="$(apt-mark showmanual)"; \
         apt-get update; \
-        apt-get install -y --no-install-recommends ca-certificates dirmngr gnupg wget; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates dirmngr gnupg wget; \
         rm -rf /var/lib/apt/lists/*; \
         dpkgArch="$(dpkg --print-architecture | awk -F- '{ print $NF }')"; \
         wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/$GOSU_VERSION/gosu-$dpkgArch"; \
@@ -18,7 +39,7 @@ RUN set -eux; \
         rm -rf "$GNUPGHOME" /usr/local/bin/gosu.asc; \
         apt-mark auto '.*' > /dev/null; \
         [ -z "$savedAptMark" ] || apt-mark manual $savedAptMark > /dev/null; \
-        apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
         chmod +x /usr/local/bin/gosu; \
         gosu --version; \
         gosu nobody true
@@ -36,7 +57,6 @@ RUN set -eux; \
                 nasm \
                 autotools-dev \
                 autoconf \
-                libjemalloc-dev \
                 tcl \
                 tcl-dev \
                 uuid-dev \
@@ -47,13 +67,14 @@ RUN set -eux; \
                 libsnappy-dev \
                 libssl-dev \
                 git; \
-        cd /tmp && git clone --branch $BRANCH https://github.com/Snapchat/KeyDB.git --recursive; \
+        cd /tmp && git clone --branch $BRANCH https://github.com/LaVoultMVP2025/KeyDB.git --recursive; \
         cd /tmp/KeyDB; \
         # disable protected mode as it relates to docker
         grep -E '^ *createBoolConfig[(]"protected-mode",.*, *1 *,.*[)],$' ./src/config.cpp; \
         sed -ri 's!^( *createBoolConfig[(]"protected-mode",.*, *)1( *,.*[)],)$!\10\2!' ./src/config.cpp; \
         grep -E '^ *createBoolConfig[(]"protected-mode",.*, *0 *,.*[)],$' ./src/config.cpp; \
-        make -j$(nproc) BUILD_TLS=yes ENABLE_FLASH=yes; \
+	# MALLOC=libc BUILD_TLS=yes USE_SYSTEMD=no
+        make -j$(nproc) MALLOC=libc BUILD_TLS=yes USE_SYSTEMD=no; \
         cd src; \
         strip keydb-cli keydb-benchmark keydb-check-rdb keydb-check-aof keydb-diagnostic-tool keydb-sentinel keydb-server; \
         mv keydb-server keydb-cli keydb-benchmark keydb-check-rdb keydb-check-aof keydb-diagnostic-tool keydb-sentinel /usr/local/bin/; \
@@ -70,8 +91,9 @@ RUN set -eux; \
                | sort -u \
                | xargs -r apt-mark manual \
         ; \
-        apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
-        rm -rf /var/lib/apt/lists/*; \
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
+        rm -rf /var/lib/apt/lists/*; 
+
 # create working directories and organize files
 RUN \
         mkdir /data && chown keydb:keydb /data; \
@@ -88,12 +110,13 @@ RUN \
         cd /etc/keydb; \
         ln -s keydb.conf redis.conf; \
         rm -rf /tmp/*
+
 # generate entrypoint script
 RUN set -eux; \
         echo '#!/bin/sh' > /usr/local/bin/docker-entrypoint.sh; \
         echo 'set -e' >> /usr/local/bin/docker-entrypoint.sh; \
         echo "# first arg is '-f' or '--some-option'" >> /usr/local/bin/docker-entrypoint.sh; \
-        echo "# or first arg is `something.conf`" >> /usr/local/bin/docker-entrypoint.sh; \
+        echo "# or first arg is 'something.conf'" >> /usr/local/bin/docker-entrypoint.sh; \
         echo 'if [ "${1#-}" != "$1" ] || [ "${1%.conf}" != "$1" ]; then' >> /usr/local/bin/docker-entrypoint.sh; \
         echo '        set -- keydb-server "$@"' >> /usr/local/bin/docker-entrypoint.sh; \
         echo 'fi' >> /usr/local/bin/docker-entrypoint.sh; \
@@ -101,7 +124,7 @@ RUN set -eux; \
         echo 'if [ -n "$KEYDB_PASSWORD" ]; then' >> /usr/local/bin/docker-entrypoint.sh; \
         echo '        set -- "$@" --requirepass "${KEYDB_PASSWORD}"' >> /usr/local/bin/docker-entrypoint.sh; \
         echo 'fi' >> /usr/local/bin/docker-entrypoint.sh; \
-        echo "# allow the container to be started with `--user`" >> /usr/local/bin/docker-entrypoint.sh; \
+        echo "# allow the container to be started with '--user'" >> /usr/local/bin/docker-entrypoint.sh; \
         echo 'if [ "$1" = "keydb-server" -a "$(id -u)" = "0" ]; then' >> /usr/local/bin/docker-entrypoint.sh; \
         echo "        find . \! -user keydb -exec chown keydb '{}' +" >> /usr/local/bin/docker-entrypoint.sh; \
         echo '        exec gosu keydb "$0" "$@"' >> /usr/local/bin/docker-entrypoint.sh; \
@@ -111,6 +134,9 @@ RUN set -eux; \
 # set remaining image properties
 VOLUME /data
 WORKDIR /data
+RUN mkdir -p /usr/local/lib
+COPY --from=snmalloc /usr/local/lib/libsnmallocshim.so /usr/local/lib/libsnmallocshim.so
+ENV LD_PRELOAD=/usr/local/lib/libsnmallocshim.so
 ENV KEYDB_PRO_DIRECTORY=/usr/local/bin/
 ENTRYPOINT ["docker-entrypoint.sh"]
 EXPOSE 6379
